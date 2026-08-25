@@ -1,0 +1,27 @@
+# Virtual environment
+venv/
+env/
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Dataset files — too large for Git (CIC-IDS2017 CSVs are 10s-100s of MB each).
+# See README for download instructions instead of committing these.
+data/raw/*.csv
+
+# Trained model artifacts — regenerable via training/train_model.py.
+# Excluded because they can be large and change every retrain; not source code.
+models/*.joblib
+
+# Live capture output — regenerated every run, not something to version.
+capture/live_flows.csv
+capture/*.csv
+
+# OS/editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
