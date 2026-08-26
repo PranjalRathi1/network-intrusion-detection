@@ -134,10 +134,16 @@ def align_row(row: pd.Series, feature_names, normalized_lookup):
 
 
 def score_row(row: pd.Series, model, label_encoder, feature_names, normalized_lookup):
-    """End-to-end: take one cicflowmeter output row, return (label, confidence, missing_features)."""
+    """End-to-end: take one cicflowmeter output row, return
+    (label, confidence, missing_features, feature_values).
+    feature_values is returned so callers can persist it for later drift
+    detection, without re-deriving it separately."""
     values, missing = align_row(row, feature_names, normalized_lookup)
     feature_df = pd.DataFrame([values], columns=feature_names)
     pred = model.predict(feature_df)[0]
     label = label_encoder.inverse_transform([pred])[0]
     confidence = float(model.predict_proba(feature_df)[0].max())
-    return label, confidence, missing
+    # Convert numpy types to plain Python floats so this is JSON-serializable
+    # (needed to store in the database's JSON column).
+    clean_values = {k: (float(v) if v is not None else None) for k, v in values.items()}
+    return label, confidence, missing, clean_values

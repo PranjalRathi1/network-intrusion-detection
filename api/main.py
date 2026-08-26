@@ -25,27 +25,29 @@ import sys
 import threading
 import time
 
+import joblib
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func, text
 
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
+from common.drift import compute_drift  # noqa: E402
 from common.scoring import load_model, normalize, score_row  # noqa: E402
 from db.database import SessionLocal  # noqa: E402
-from db.models import Prediction  # noqa: E402
+from db.models import DriftMetric, Prediction  # noqa: E402
 
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "..", "models")
-OUT_CSV = os.path.join(os.path.dirname(__file__), "live_flows.csv")
 POLL_INTERVAL = 2.0
 
-app = FastAPI(title="NIDS Scoring API", version="0.2.0")
+app = FastAPI(title="NIDS Scoring API", version="0.3.0")
 
 # --- shared state for the background capture/scoring thread ---
 _state = {
     "model": None,
     "label_encoder": None,
     "feature_names": None,
+    "reference_stats": None,
     "capture_proc": None,
     "capture_thread": None,
     "stop_event": None,
@@ -58,12 +60,17 @@ class StartCaptureRequest(BaseModel):
     interface: str
 
 
+class DriftCheckRequest(BaseModel):
+    lookback: int = 200  # how many recent predictions to check drift against
+
+
 @app.on_event("startup")
 def startup():
     model, label_encoder, feature_names = load_model(MODEL_DIR)
     _state["model"] = model
     _state["label_encoder"] = label_encoder
     _state["feature_names"] = feature_names
+    _state["reference_stats"] = joblib.load(os.path.join(MODEL_DIR, "reference_stats.joblib"))
     print(f"Model loaded: expecting {len(feature_names)} features.")
 
     # Fail fast with a clear message if the database isn't reachable/set up yet,
@@ -83,11 +90,8 @@ def startup():
         )
 
 
-def _capture_loop(interface: str, stop_event: threading.Event):
-    if os.path.exists(OUT_CSV):
-        os.remove(OUT_CSV)
-
-    cmd = ["cicflowmeter", "-i", interface, "-c", OUT_CSV]
+def _capture_loop(interface: str, stop_event: threading.Event, out_csv: str):
+    cmd = ["cicflowmeter", "-i", interface, "-c", out_csv]
     proc = subprocess.Popen(cmd)
     _state["capture_proc"] = proc
 
@@ -95,10 +99,10 @@ def _capture_loop(interface: str, stop_event: threading.Event):
     try:
         while not stop_event.is_set():
             time.sleep(POLL_INTERVAL)
-            if not os.path.exists(OUT_CSV):
+            if not os.path.exists(out_csv):
                 continue
             try:
-                df = pd.read_csv(OUT_CSV)
+                df = pd.read_csv(out_csv)
             except Exception:
                 continue
 
@@ -110,7 +114,7 @@ def _capture_loop(interface: str, stop_event: threading.Event):
             db = SessionLocal()
             try:
                 for _, row in new_rows.iterrows():
-                    label, confidence, missing = score_row(
+                    label, confidence, missing, feature_values = score_row(
                         row, _state["model"], _state["label_encoder"], _state["feature_names"], normalized_lookup
                     )
                     if missing and not _state["missing_warned"]:
@@ -122,6 +126,7 @@ def _capture_loop(interface: str, stop_event: threading.Event):
                         dst_ip=str(row.get("dst_ip", "?")),
                         label=str(label),
                         confidence=confidence,
+                        features=feature_values,
                     )
                     db.add(record)
                 db.commit()
@@ -143,7 +148,8 @@ def start_capture(req: StartCaptureRequest):
         raise HTTPException(status_code=400, detail="Capture already running. Call /capture/stop first.")
 
     stop_event = threading.Event()
-    thread = threading.Thread(target=_capture_loop, args=(req.interface, stop_event), daemon=True)
+    out_csv = os.path.join(os.path.dirname(__file__), f"live_flows_{int(time.time())}.csv")
+    thread = threading.Thread(target=_capture_loop, args=(req.interface, stop_event, out_csv), daemon=True)
     _state["stop_event"] = stop_event
     _state["interface"] = req.interface
     _state["capture_thread"] = thread
@@ -198,6 +204,78 @@ def predictions_summary():
         counts = {label: count for label, count in rows}
         total = sum(counts.values())
         return {"total": total, "by_label": counts}
+    finally:
+        db.close()
+
+
+@app.post("/drift/check")
+def run_drift_check(req: DriftCheckRequest):
+    """
+    Pulls the most recent `lookback` predictions' stored feature values,
+    compares their per-feature mean against the training reference stats
+    (models/reference_stats.joblib), and writes one drift_metrics row per
+    feature. This is independent of the classifier's label output — a batch
+    of traffic can be flagged as drifted even if every flow in it was
+    (perhaps wrongly) classified as BENIGN.
+    """
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(Prediction.features)
+            .filter(Prediction.features.isnot(None))
+            .order_by(Prediction.timestamp.desc())
+            .limit(req.lookback)
+            .all()
+        )
+        live_features = [r.features for r in rows if r.features]
+
+        if not live_features:
+            raise HTTPException(
+                status_code=400,
+                detail="No predictions with stored feature values found. Run a capture session first.",
+            )
+
+        drift_results = compute_drift(_state["reference_stats"], live_features, _state["feature_names"])
+
+        for result in drift_results:
+            db.add(
+                DriftMetric(
+                    feature_name=result["feature_name"],
+                    statistic=result["statistic"],
+                    value=result["value"],
+                    is_drifted=result["is_drifted"],
+                )
+            )
+        db.commit()
+
+        drifted = [r for r in drift_results if r["is_drifted"]]
+        return {
+            "checked_flows": len(live_features),
+            "features_checked": len(drift_results),
+            "features_drifted": len(drifted),
+            "drifted_features": drifted,
+        }
+    finally:
+        db.close()
+
+
+@app.get("/drift/recent")
+def recent_drift(limit: int = 50):
+    db = SessionLocal()
+    try:
+        rows = db.query(DriftMetric).order_by(DriftMetric.timestamp.desc()).limit(limit).all()
+        items = [
+            {
+                "id": r.id,
+                "timestamp": r.timestamp.strftime("%Y-%m-%d %H:%M:%S") if r.timestamp else None,
+                "feature_name": r.feature_name,
+                "statistic": r.statistic,
+                "value": r.value,
+                "is_drifted": r.is_drifted,
+            }
+            for r in rows
+        ]
+        return {"count": len(items), "drift_metrics": items}
     finally:
         db.close()
 

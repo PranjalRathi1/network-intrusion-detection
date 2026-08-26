@@ -66,7 +66,9 @@ def main():
             normalized_lookup = {normalize(c): c for c in df.columns}
 
             for _, row in new_rows.iterrows():
-                label, confidence, missing = score_row(row, model, label_encoder, feature_names, normalized_lookup)
+                label, confidence, missing, _features = score_row(
+                    row, model, label_encoder, feature_names, normalized_lookup
+                )
                 if missing and not missing_warned:
                     print(
                         f"WARNING: {len(missing)} expected feature(s) still unmapped "

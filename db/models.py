@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String
+from sqlalchemy import JSON, Boolean, Column, DateTime, Float, Integer, String
 from sqlalchemy.sql import func
 
 from db.database import Base
@@ -13,6 +13,10 @@ class Prediction(Base):
     dst_ip = Column(String(45))
     label = Column(String(50), nullable=False, index=True)
     confidence = Column(Float, nullable=False)
+    # Raw feature values for this flow (feature_name -> value), used by drift
+    # detection to compare live traffic statistics against training statistics.
+    # Nullable so older rows (predicted before this column existed) don't break.
+    features = Column(JSON, nullable=True)
 
 
 class DriftMetric(Base):
