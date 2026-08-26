@@ -244,16 +244,24 @@ complete.**
 
 ## 3. Current Repo State
 
+Project is version-controlled on GitHub as of this step. `.gitignore` excludes the large
+CIC-IDS2017 CSVs, the virtual environment, generated model artifacts, and live capture
+output — none of which belong in source control (too large, regenerable, or
+machine-specific).
+
 ```
 nids-project/
 ├── data/raw/                  # CIC-IDS2017 CSVs (not committed — see README setup steps)
 ├── training/
 │   └── train_model.py         # done — trains + saves model, label encoder, feature list, reference stats
 ├── models/                    # done — model.joblib, label_encoder.joblib, feature_names.joblib, reference_stats.joblib
+├── common/
+│   └── scoring.py             # done — shared FEATURE_MAP + scoring logic, used by both capture/ and api/
 ├── capture/
 │   ├── list_interfaces.py     # done — lists network interfaces for --interface
-│   └── live_score.py          # done, verified on real traffic — live capture + real-time scoring
-├── api/                       # not started — FastAPI serving layer
+│   └── live_score.py          # done, verified on real traffic — standalone CLI capture + scoring
+├── api/
+│   └── main.py                # done — FastAPI service wrapping the same capture+scoring pipeline
 ├── db/                        # not started — PostgreSQL schema for predictions + drift metrics
 └── requirements.txt
 ```
@@ -272,19 +280,76 @@ nids-project/
   patch lives only in the local Python environment's site-packages, not in this repo —
   worth remembering if the environment is ever rebuilt fresh (`pip install cicflowmeter`
   will restore the original, broken call site).
-- Live-scored traffic so far has only been ordinary benign browsing. The pipeline has not
-  yet been tested against deliberately generated attack-like traffic (e.g. a controlled
-  nmap scan against your own machine) to confirm it correctly flags something as non-BENIGN
-  in a live setting, as opposed to only ever having been validated on the static test split.
+- Live-scored traffic so far has only been ordinary benign browsing — through both the
+  standalone script (Step 3) and now the API (Step 4/5). The pipeline has not yet been
+  tested against deliberately generated attack-like traffic (e.g. a controlled nmap scan
+  against your own machine) to confirm it correctly flags something as non-BENIGN in a live
+  setting, as opposed to only ever having been validated on the static test split.
+- Predictions are stored in memory only (`api/main.py`'s `deque`, capped at 500 records) —
+  restarting the API loses all prediction history. This is intentional for now (see Step
+  4/5 notes) and gets replaced by PostgreSQL in Step 6.
 
 ## 5. Next Steps
 
-- Run `live_score.py` against real traffic and fix any column-mapping issues it surfaces
-- Build the FastAPI serving layer (`api/`), likely replacing the CSV-polling approach with
-  cicflowmeter's `-u` (URL POST) mode pointed directly at a FastAPI endpoint
-- Design and build the PostgreSQL schema (`db/`)
+- Design and build the PostgreSQL schema (`db/`), replacing the in-memory `deque` in
+  `api/main.py` with real persistent logging
 - Implement drift detection against `models/reference_stats.joblib`
+- Run a controlled attack-simulation test (e.g. nmap scan against your own machine) through
+  the live pipeline to confirm it correctly flags non-BENIGN traffic, not just BENIGN
 - Docker Compose to tie it all together
+
+---
+
+### Step 4/5 — FastAPI serving layer
+
+**Decision made before building:** keep the CSV-polling capture approach already verified
+working in Step 3 (cicflowmeter `-c` mode → poll CSV → score), rather than switching to
+cicflowmeter's `-u` mode (POST each flow as JSON directly to a URL). The POST-based
+approach is architecturally cleaner and is the more natural long-term fit for a service
+like this, but switching to it *at the same time* as building the API layer would stack two
+unverified things together (a new transport mechanism + a new service). Kept the proven
+approach for now; the POST-based redesign is a reasonable future improvement once the API
+itself is stable.
+
+**Refactor before building the API:** rather than duplicating the capture/scoring logic
+between the existing `capture/live_score.py` script and the new API, pulled the shared
+pieces (the `FEATURE_MAP`, `load_model`, `align_row`, `score_row`) into a new
+`common/scoring.py` module that both now import. Rationale: this logic was hard-won (a real
+package bug found and patched, a real column-mapping bug found and fixed) — duplicating it
+between two files would mean any future fix has to be applied twice, and the two copies
+could silently drift apart. `live_score.py` was rewritten to import from `common/` and now
+does noticeably less — the CLI script's job is really just "wire cicflowmeter's subprocess
+and the shared scorer together for terminal output," nothing more.
+
+**What was built (`api/main.py`):**
+- `POST /capture/start {interface}` — starts a background thread running the same
+  cicflowmeter-subprocess + CSV-poll loop as the standalone script, but inside a FastAPI
+  service instead of blocking a terminal.
+- `POST /capture/stop` — stops the background thread and terminates the cicflowmeter
+  subprocess cleanly.
+- `GET /capture/status` — whether capture is currently running and on which interface.
+- `GET /predictions/recent?limit=N` — most recent scored flows.
+- `GET /predictions/summary` — count of predictions by label (quick way to see "how much
+  BENIGN vs. attack traffic have we seen" without scrolling through raw records).
+- `GET /health` — confirms the model loaded correctly at startup.
+
+**Why in-memory storage for now, not straight to PostgreSQL:** wanted to verify the API's
+shape (does starting/stopping capture via HTTP actually work, do the background thread and
+FastAPI's request handling coexist cleanly) as its own independently-testable step, rather
+than debugging "is the API broken" and "is the database wiring broken" at the same time.
+The in-memory `deque` is explicitly capped and documented as a placeholder — Step 6 replaces
+it with real persistence, and the API's shape (what each endpoint returns) shouldn't need to
+change much when that happens, just where the data comes from internally.
+
+**Threading note:** capture runs in a background `daemon=True` thread so it doesn't block
+FastAPI's main request-handling loop, and a `threading.Event` is used to signal it to stop
+cleanly from the `/capture/stop` endpoint rather than killing the thread abruptly.
+
+**Verified:** ran the API for real (`uvicorn main:app --reload`, as Administrator),
+called `POST /capture/start` with `{"interface": "Wi-Fi"}`, browsed normally, then called
+`GET /predictions/recent` and `GET /predictions/summary` — both correctly returned scored
+flows (5 total, all BENIGN, consistent with Step 3's result on the same kind of traffic).
+No errors on first run. **Step 4/5 is complete and confirmed working**, not just built.
 
 ---
 
