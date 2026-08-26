@@ -261,8 +261,12 @@ nids-project/
 │   ├── list_interfaces.py     # done — lists network interfaces for --interface
 │   └── live_score.py          # done, verified on real traffic — standalone CLI capture + scoring
 ├── api/
-│   └── main.py                # done — FastAPI service wrapping the same capture+scoring pipeline
-├── db/                        # not started — PostgreSQL schema for predictions + drift metrics
+│   └── main.py                # done — FastAPI service, now persists predictions to PostgreSQL
+├── db/
+│   ├── schema.sql              # done — reference SQL (tables also created via SQLAlchemy)
+│   ├── database.py             # done — SQLAlchemy engine/session setup
+│   ├── models.py                # done — Prediction and DriftMetric ORM models
+│   └── init_db.py               # done — run once to create tables
 └── requirements.txt
 ```
 
@@ -285,18 +289,91 @@ nids-project/
   tested against deliberately generated attack-like traffic (e.g. a controlled nmap scan
   against your own machine) to confirm it correctly flags something as non-BENIGN in a live
   setting, as opposed to only ever having been validated on the static test split.
-- Predictions are stored in memory only (`api/main.py`'s `deque`, capped at 500 records) —
-  restarting the API loses all prediction history. This is intentional for now (see Step
-  4/5 notes) and gets replaced by PostgreSQL in Step 6.
+- Live-scored traffic through the full DB-backed pipeline has, again, only been ordinary
+  benign browsing. Still haven't run a deliberate attack simulation (e.g. nmap scan against
+  your own machine) to confirm the end-to-end pipeline correctly flags and persists a
+  non-BENIGN prediction — this remains the most important untested scenario in the project.
 
 ## 5. Next Steps
 
-- Design and build the PostgreSQL schema (`db/`), replacing the in-memory `deque` in
-  `api/main.py` with real persistent logging
-- Implement drift detection against `models/reference_stats.joblib`
+- Implement drift detection against `models/reference_stats.joblib`, writing results into
+  the now-ready `drift_metrics` table
 - Run a controlled attack-simulation test (e.g. nmap scan against your own machine) through
   the live pipeline to confirm it correctly flags non-BENIGN traffic, not just BENIGN
 - Docker Compose to tie it all together
+
+---
+
+### Step 6 — PostgreSQL persistence
+
+**What we did:** installed PostgreSQL locally, created a dedicated `nids_db` database and
+`nids_user` (rather than using the `postgres` superuser directly — standard practice, keeps
+the app's database permissions scoped to just what it needs). Built two tables:
+- `predictions` — one row per scored flow (timestamp, src/dst IP, label, confidence)
+- `drift_metrics` — one row per (feature, statistic) drift measurement, ready for Step 7
+
+**Why SQLAlchemy ORM models instead of raw SQL in the app code:** `db/schema.sql` exists as
+a readable reference, but the tables are actually created via SQLAlchemy
+(`db/models.py` + `db/init_db.py`). This means the API code works with Python objects
+(`Prediction(...)`) instead of hand-written SQL strings scattered through `api/main.py` —
+less error-prone, and if a column ever needs to change, it changes in one place
+(`models.py`) rather than in every raw query that touches that table.
+
+**Why a separate `db/database.py` for the engine/session setup:** keeps the database
+connection configuration (URL, engine creation) in exactly one place. `api/main.py` and any
+future script (e.g. the Step 7 drift-detection job) both import `SessionLocal` from here
+rather than each creating their own engine — one source of truth for "how do we connect."
+
+**Connection configuration:** uses a `NIDS_DATABASE_URL` environment variable if set,
+otherwise falls back to a sensible local default matching the setup instructions below.
+This means the same code works locally now and can point at a different database later
+(e.g. inside Docker Compose in Step 8) just by changing an environment variable — no code
+changes needed.
+
+**Refactor to `api/main.py`:** replaced the in-memory `deque` from Step 4/5 with real
+writes: each scored flow becomes a `Prediction` row, committed to PostgreSQL inside the
+background capture thread. `/predictions/recent` and `/predictions/summary` now query the
+database directly instead of reading from memory. Notably, **the API's external shape
+(endpoint paths, response format) didn't need to change at all** — exactly the outcome the
+Step 4/5 in-memory placeholder was designed to enable.
+
+**Added a startup safety check:** the FastAPI `startup` event now runs a trivial
+`SELECT 1` against the database and prints a clear warning if it fails (wrong credentials,
+PostgreSQL not running, tables not created yet) — rather than the failure only surfacing
+confusingly later, the first time a flow tries to save.
+
+**Setup steps required on your machine** (not just code): install PostgreSQL, create the
+`nids_db` database and `nids_user` login, then run `python -m db.init_db` once from the
+project root to actually create the `predictions` and `drift_metrics` tables before
+starting the API.
+
+**Status:** Verified for real, including the specific thing that actually matters about a
+database (persistence, not just "writes succeed"). Sequence run:
+1. Hit a genuine PostgreSQL 15+ behavior change during setup: newer PostgreSQL versions no
+   longer grant regular users automatic `CREATE TABLE` rights on the `public` schema by
+   default (only the database owner gets that automatically now). `python -m db.init_db`
+   failed with `permission denied for schema public` until `GRANT ALL PRIVILEGES ON SCHEMA
+   public TO nids_user;` was run as the superuser. Not a bug in our code — a real, common
+   PostgreSQL gotcha worth knowing about.
+2. Hit a real bug in the startup health-check code: `db.execute("SELECT 1")` used a bare
+   string, which SQLAlchemy 1.x allowed but **SQLAlchemy 2.0 rejects** — raw SQL now must be
+   wrapped in `text()` explicitly (a deliberate safety change in the library, not a
+   regression). Fixed by importing `text` from `sqlalchemy` and wrapping the query:
+   `db.execute(text("SELECT 1"))`.
+3. With both fixed, ran the real persistence test: started the API, called
+   `POST /capture/start`, browsed normally, confirmed predictions appearing via
+   `GET /predictions/recent` (7 rows, all BENIGN — matching every prior test). Then
+   **closed the API entirely and restarted it**, and called `/predictions/recent` again
+   with no new capture started. All 9 prior predictions (2 more had come in during the
+   restart window from the still-running capture thread/subprocess) were still there with
+   their original IDs and timestamps intact.
+
+This is the meaningful proof-point: an in-memory store (Step 4/5's original design) would
+have returned an empty list after a restart. Getting the same data back after fully closing
+and reopening the API is what actually demonstrates persistence, not just "the write
+succeeded once." **Step 6 is complete and verified**, both bugs found were genuinely
+external to the core logic (a PostgreSQL version behavior change, and a library API
+change) rather than a fault in the pipeline's design.
 
 ---
 

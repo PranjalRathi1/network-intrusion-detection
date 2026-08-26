@@ -1,0 +1,26 @@
+from sqlalchemy import Boolean, Column, DateTime, Float, Integer, String
+from sqlalchemy.sql import func
+
+from db.database import Base
+
+
+class Prediction(Base):
+    __tablename__ = "predictions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    timestamp = Column(DateTime, server_default=func.now(), index=True)
+    src_ip = Column(String(45))
+    dst_ip = Column(String(45))
+    label = Column(String(50), nullable=False, index=True)
+    confidence = Column(Float, nullable=False)
+
+
+class DriftMetric(Base):
+    __tablename__ = "drift_metrics"
+
+    id = Column(Integer, primary_key=True, index=True)
+    timestamp = Column(DateTime, server_default=func.now(), index=True)
+    feature_name = Column(String(100), nullable=False)
+    statistic = Column(String(50), nullable=False)
+    value = Column(Float, nullable=False)
+    is_drifted = Column(Boolean, default=False)
