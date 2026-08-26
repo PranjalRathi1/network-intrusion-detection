@@ -23,7 +23,8 @@ class DriftMetric(Base):
     __tablename__ = "drift_metrics"
 
     id = Column(Integer, primary_key=True, index=True)
-    timestamp = Column(DateTime, server_default=func.now(), index=True)
+    timestamp = Column(DateTime, server_default=func.now(), index=True)  # when the check ran (batch end)
+    window_start = Column(DateTime, nullable=True)  # start of the flow batch this check covered
     feature_name = Column(String(100), nullable=False)
     statistic = Column(String(50), nullable=False)
     value = Column(Float, nullable=False)
