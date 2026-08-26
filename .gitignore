@@ -25,3 +25,6 @@ capture/*.csv
 Thumbs.db
 .vscode/
 .idea/
+
+# Local secrets — never commit real credentials.
+.env

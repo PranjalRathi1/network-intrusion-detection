@@ -125,18 +125,22 @@ async function loadDriftWindows() {
   try {
     const res = await fetch('/drift/windows');
     const data = await res.json();
-    // Server timestamps are naive local (IST) wall-clock strings, not UTC —
-    // appending 'Z' would mislabel them as UTC and shift them ~5.5 hours off.
+    // Server timestamps are UTC (enforced via TZ=UTC in docker-compose.yml) — do not
+    // assume local time here even though a prior fix did, because the underlying
+    // database backend changed.
     driftWindows = data.windows.map(w => ({
-      start: w.window_start ? new Date(w.window_start.replace(' ', 'T')) : null,
-      end: w.window_end ? new Date(w.window_end.replace(' ', 'T')) : null,
+      start: w.window_start ? new Date(w.window_start.replace(' ', 'T') + 'Z') : null,
+      end: w.window_end ? new Date(w.window_end.replace(' ', 'T') + 'Z') : null,
       features: w.drifted_features
     }));
   } catch (e) { console.error('Failed to load drift windows', e); }
 }
 
 function driftContextFor(timestampStr) {
-  const t = new Date(timestampStr.replace(' ', 'T'));
+  // Server timestamps are UTC (enforced via TZ=UTC in docker-compose.yml) — do not
+  // assume local time here even though a prior fix did, because the underlying
+  // database backend changed.
+  const t = new Date(timestampStr.replace(' ', 'T') + 'Z');
   for (const w of driftWindows) {
     if (w.start && w.end && t >= w.start && t <= w.end) {
       return w.features;
@@ -170,8 +174,12 @@ async function loadPage(offset) {
     const driftCell = drifted
       ? `<span class="drift-badge" title="${drifted.join(', ')}">Part of drifted batch (${drifted.length} feature${drifted.length > 1 ? 's' : ''})</span>`
       : `<span class="no-drift">—</span>`;
+    // p.timestamp is UTC text from the server (e.g. "2026-08-26 09:41:00");
+    // parse it the same way as elsewhere, then format for display in the
+    // viewer's own local timezone rather than showing the raw UTC string.
+    const displayTs = new Date(p.timestamp.replace(' ', 'T') + 'Z').toLocaleString();
     tr.innerHTML = `
-      <td>${p.timestamp}</td>
+      <td>${displayTs}</td>
       <td>${p.src_ip}</td>
       <td>${p.dst_ip}</td>
       <td><span class="${tagClass}">${p.label}</span></td>

@@ -375,10 +375,10 @@ async function refreshDrift() {
     const data = await fetchJSON('/drift/recent?limit=78');
     const strip = document.getElementById('driftStrip');
     const latestRow = data.drift_metrics && data.drift_metrics[0];
-    // Server timestamps are naive local (IST) wall-clock strings, not UTC —
-    // appending 'Z' would mislabel them and throw off comparisons against
-    // real client-side clock values (sessionStartAt, Date.now()) below.
-    const latestCheckAt = latestRow ? new Date(latestRow.timestamp.replace(' ', 'T')) : null;
+    // Server timestamps are UTC (enforced via TZ=UTC in docker-compose.yml) — do not
+    // assume local time here even though a prior fix did, because the underlying
+    // database backend changed.
+    const latestCheckAt = latestRow ? new Date(latestRow.timestamp.replace(' ', 'T') + 'Z') : null;
 
     // drift_metrics is a global table shared across every session — the
     // "latest" row in it may well predate this page load (e.g. a check that
@@ -386,7 +386,22 @@ async function refreshDrift() {
     // dashboard is only allowed to reflect data from sessionStartAt onward,
     // so a pre-session result is treated exactly like "no check yet" rather
     // than being surfaced as this session's current status.
-    if (!latestRow || latestCheckAt < sessionStartAt) {
+    //
+    // A timestamp check alone is NOT enough, though: /drift/check's "since"
+    // boundary (see its docstring in main.py) is read from MAX(drift_metrics
+    // .timestamp) globally, with no awareness of browser sessions at all —
+    // deliberately, so the drift stream survives API restarts without gaps.
+    // That means the 30s auto-check (or a manual "Run Drift Check Now"
+    // click) can find a backlog of >=MIN_FLOWS_FOR_DRIFT_CHECK *old* flows
+    // left over from a previous session/capture run, compute real drift over
+    // them, and write a brand-new row stamped with the current time — a row
+    // that legitimately passes the timestamp check above despite reflecting
+    // zero traffic from this session. sessionFlowCount only increments once
+    // this session has actually observed a new flow via refreshTraffic(), so
+    // requiring it to be >0 closes that gap: a result can't be shown as
+    // "current" until this session has real traffic of its own, no matter
+    // how fresh the row's own timestamp looks.
+    if (!latestRow || latestCheckAt < sessionStartAt || sessionFlowCount === 0) {
       strip.innerHTML = '<span class="drift-chip">No drift check completed yet this session — click "Run Drift Check Now" above</span>';
       latestDriftHasIssue = false;
       latestDriftFeatureNames = [];
@@ -409,8 +424,10 @@ async function refreshDrift() {
       strip.appendChild(chip);
     }
     const driftedCount = latestBatch.filter(d => d.is_drifted).length;
+    // latestCheckAt is already a correctly-parsed Date (UTC in, local out);
+    // display that instead of the raw UTC string in latestTs.
     document.getElementById('driftSummary').textContent =
-      driftedCount + ' / ' + latestBatch.length + ' features drifted (as of ' + latestTs + ')';
+      driftedCount + ' / ' + latestBatch.length + ' features drifted (as of ' + latestCheckAt.toLocaleTimeString() + ')';
 
     latestDriftHasIssue = driftedCount > 0;
     latestDriftFeatureNames = latestBatch.filter(d => d.is_drifted).map(d => d.feature_name);
